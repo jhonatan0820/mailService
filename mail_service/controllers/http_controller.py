@@ -87,42 +87,74 @@ def create_handler(settings, token_service, email_service, quota_service):
             return self._json(404, {"error": "No encontrado"})
 
         def do_POST(self):
-            if self.path not in ("/api/send", "/api/send-bulk"):
+            if self.path not in ("/api/send-frontend", "/api/send-backend"):
                 return self._json(404, {"error": "No encontrado"})
+            backend_request = self.path == "/api/send-backend"
+            backend_token = self._backend_token() if backend_request else None
+            if backend_request and not backend_token:
+                logger.warning("Backend email request rejected: missing TokenService token")
+                return self._json(401, {"error": "Envía el token de TokenService en Authorization: Bearer"})
             try:
                 payload = self._read_json()
-                if self.path == "/api/send-bulk":
+                if backend_request:
+                    return self._send_backend_email(payload, backend_token)
+                if "recipients" in payload:
                     return self._send_bulk(payload)
                 return self._send_email(payload)
             except RequestError as error:
                 return self._json(error.status, {"error": str(error)})
 
+        def _backend_token(self):
+            scheme, separator, supplied_token = self.headers.get("Authorization", "").partition(" ")
+            if not separator or scheme.casefold() != "bearer":
+                return None
+            token = supplied_token.strip()
+            return token if token and len(token) <= 8192 else None
+
+        def _send_backend_email(self, payload, token):
+            bulk = "recipients" in payload
+            recipients = self._validate_recipients(payload) if bulk else None
+            recipient = None if bulk else payload.get("to")
+            _, subject, text, html, attachments = self._validate_message(
+                payload,
+                recipients[0] if bulk else recipient,
+            )
+            if not settings.token_service_api_token or not email_service.configured:
+                logger.error("Backend send rejected: required integration is not configured")
+                return self._json(503, {"error": "El servicio de correo no está disponible"})
+            try:
+                logger.info("Authenticated backend email request started recipients=%s", len(recipients) if bulk else 1)
+                token_service.validate(token)
+            except InvalidTokenError:
+                logger.warning("Backend email rejected: supplied TokenService token is invalid or inactive")
+                return self._json(401, {"error": "El token de TokenService no es válido o está inactivo"})
+            except IntegrationError as error:
+                logger.error("Backend send stopped during TokenService validation: %s", error)
+                return self._json(502, {"error": "No se pudo preparar el envío"})
+            if bulk:
+                result = email_service.send_many(recipients, subject, text, html, attachments)
+                logger.info(
+                    "Authenticated backend bulk send completed requested=%s sent=%s failed=%s; daily frontend quota unchanged",
+                    len(recipients), result["sent"], result["failed"],
+                )
+                return self._json(200, {
+                    "ok": result["failed"] == 0,
+                    "requested": len(recipients),
+                    **result,
+                })
+            try:
+                message_id = email_service.send(recipient, subject, text, html, attachments)
+                logger.info("Authenticated backend email accepted by Resend; daily frontend quota unchanged")
+                return self._json(200, {"ok": True, "id": message_id})
+            except DeliveryError as error:
+                logger.error("Authenticated backend email failed: %s", error)
+                return self._json(502, {"error": "No se pudo enviar el correo"})
+
         def _send_bulk(self, payload):
             ip, client_id = self._client_identity()
             if not client_id:
                 return self._json(400, {"error": "Falta un identificador de equipo válido"})
-            recipients = payload.get("recipients")
-            if not isinstance(recipients, list) or not recipients:
-                return self._json(400, {"error": "Carga al menos un correo válido"})
-            normalized = []
-            seen = set()
-            for value in recipients:
-                if not isinstance(value, str):
-                    return self._json(400, {"error": "La lista contiene un correo inválido"})
-                address = value.strip()
-                local, separator, _ = address.rpartition("@")
-                if (
-                    not separator or len(address) > 254 or len(local) > 64
-                    or local.startswith(".") or local.endswith(".") or ".." in local
-                    or not EMAIL_PATTERN.fullmatch(address)
-                ):
-                    return self._json(400, {"error": "La lista contiene un correo inválido"})
-                key = address.casefold()
-                if key not in seen:
-                    normalized.append(address)
-                    seen.add(key)
-            if not normalized:
-                return self._json(400, {"error": "Carga al menos un correo válido"})
+            normalized = self._validate_recipients(payload)
 
             _, subject, text, html, attachments = self._validate_message(payload, normalized[0])
             quota = quota_service.get_quota(ip, client_id)
@@ -171,6 +203,32 @@ def create_handler(settings, token_service, email_service, quota_service):
                 "skipped": skipped,
                 "limitReached": skipped > 0,
             })
+
+        @staticmethod
+        def _validate_recipients(payload):
+            recipients = payload.get("recipients")
+            if not isinstance(recipients, list) or not recipients:
+                raise RequestError(400, "Carga al menos un correo válido")
+            normalized = []
+            seen = set()
+            for value in recipients:
+                if not isinstance(value, str):
+                    raise RequestError(400, "La lista contiene un correo inválido")
+                address = value.strip()
+                local, separator, _ = address.rpartition("@")
+                if (
+                    not separator or len(address) > 254 or len(local) > 64
+                    or local.startswith(".") or local.endswith(".") or ".." in local
+                    or not EMAIL_PATTERN.fullmatch(address)
+                ):
+                    raise RequestError(400, "La lista contiene un correo inválido")
+                key = address.casefold()
+                if key not in seen:
+                    normalized.append(address)
+                    seen.add(key)
+            if not normalized:
+                raise RequestError(400, "Carga al menos un correo válido")
+            return normalized
 
         def _send_email(self, payload):
             ip, client_id = self._client_identity()

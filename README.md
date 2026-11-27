@@ -194,11 +194,12 @@ están configuradas. No devuelve sus valores.
 Devuelve la IP detectada, los usos del día, los disponibles y si la IP está
 exenta. Requiere `X-Client-Id`, generado por el navegador.
 
-### `POST /api/send`
+### `POST /api/send-frontend`
 
-Emite y valida internamente un token genérico con TokenService y envía el
-mensaje si está activo. Requiere `X-Client-Id`; no requiere un token en la
-solicitud del navegador.
+Genera y valida un token genérico mediante EncryptService y TokenService antes
+de enviar. Requiere `X-Client-Id`; el navegador no envía el token. Este endpoint
+es para el front y consume la cuota diaria por IP y equipo: cada destinatario
+procesado consume un uso, aunque Resend rechace la entrega.
 
 ```json
 {
@@ -216,13 +217,12 @@ limitado a 36 MB; texto y HTML combinados admiten hasta 100 KB. Se aceptan hasta
 hasta 200 caracteres. Una respuesta exitosa incluye el identificador del
 mensaje devuelto por Resend.
 
-El endpoint `POST /api/send-bulk` recibe el mismo contenido del mensaje, pero
-usa `recipients` en lugar de `to`. La interfaz acepta archivos `.txt`, ignora
-líneas en blanco y destinatarios repetidos, sin un límite de cantidad
-por lista. El cuerpo HTTP mantiene el límite general del servicio de 36 MB. El
-servicio reserva de forma atómica los usos disponibles y envía hasta agotarlos.
-La respuesta resume los correos enviados, los que Resend no aceptó y los que
-quedaron pendientes por el límite diario.
+Para el envío masivo, el mismo endpoint acepta `recipients` en lugar de `to`.
+La interfaz acepta archivos `.txt`, ignora líneas en blanco y destinatarios
+repetidos, sin límite de cantidad por lista. El cuerpo HTTP mantiene el límite
+general del servicio de 36 MB. El servicio reserva de forma atómica los usos
+disponibles y envía hasta agotarlos. La respuesta resume los correos enviados,
+los que Resend no aceptó y los que quedaron pendientes por el límite diario.
 
 ```json
 {
@@ -231,6 +231,24 @@ quedaron pendientes por el límite diario.
   "text": "Mensaje enviado individualmente a cada destinatario"
 }
 ```
+
+### `POST /api/send-backend`
+
+Canal para llamadas desde otros backends. No consume la cuota diaria del front.
+El servicio llamador debe obtener un token activo de TokenService y enviarlo en
+`Authorization: Bearer <token>`. Mail Service valida ese mismo token con
+TokenService y no genera otro. La credencial `token-service.api-token` en el
+archivo de secretos es privada de Mail Service y se usa para comunicarse con
+TokenService; el llamador no debe enviarla.
+
+```http
+POST /api/send-backend
+Authorization: Bearer <token-generado-por-TokenService>
+Content-Type: application/json
+```
+
+Para un destinatario, el cuerpo es igual al del endpoint del front. Se puede
+incluir `attachments` con el archivo en Base64:
 
 ```json
 {
@@ -246,6 +264,32 @@ quedaron pendientes por el límite diario.
   ]
 }
 ```
+
+Para varios destinatarios, reemplaza `to` por `recipients`. El servicio envía
+un mensaje individual a cada dirección y copia los mismos adjuntos en cada
+correo:
+
+```json
+{
+  "recipients": ["persona1@ejemplo.com", "persona2@ejemplo.com"],
+  "subject": "Documentos",
+  "text": "Adjunto los documentos solicitados.",
+  "attachments": [
+    {
+      "filename": "documento.pdf",
+      "content": "JVBERi0xLjQK...",
+      "contentType": "application/pdf"
+    }
+  ]
+}
+```
+
+La respuesta masiva informa `requested`, `sent` y `failed`; revisa el resultado
+porque Resend puede aceptar unos mensajes y rechazar otros. Un `401` indica que
+el token falta, está inactivo o fue rechazado por TokenService. Un `502` indica
+un fallo al validar el token o entregar el correo. El cuerpo viaja como JSON
+por HTTPS; EncryptService se usa para las llamadas internas a TokenService,
+no para cifrar el mensaje de correo.
 
 ## Estructura del repositorio
 
