@@ -1,0 +1,25 @@
+
+services:
+  mailService:
+    container_name: mailService
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: mailservice:latest
+    expose:
+      - "8080"
+    environment:
+      SECRETS_FILE: /run/secrets/application-secrets.yml
+    volumes:
+      - ./application-secrets.yml:/run/secrets/application-secrets.yml:ro
+      - mail-service-limits:/app/data
+    restart: unless-stopped
+    networks:
+      - homelab
+
+networks:
+  homelab:
+    external: true
+
+volumes:
+  mail-service-limits:

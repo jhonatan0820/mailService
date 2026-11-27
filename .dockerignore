@@ -1,0 +1,10 @@
+.git
+.env
+.env.*
+application-secrets.yml
+application-secrets.*.yml
+!application-secrets.example.yml
+__pycache__
+*.py[cod]
+venv
+.venv

@@ -1,0 +1,1 @@
+"""Mail Service microservice package."""
